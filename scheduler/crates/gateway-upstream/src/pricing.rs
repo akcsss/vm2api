@@ -629,9 +629,28 @@ fn active_window_used(win: &WindowQuotaState, duration_ms: u64, now_ms: u64) -> 
 }
 
 /// Determine whether `BillingDelta::force_sync_flush` must be set to prevent quota oversell:
-/// - Total `quota_limit > 0 && quota_used + cost_usd >= quota_limit`; OR
+/// - Total `quota_limit > 0 && quota_used + cost_usd >= quota_limit`;
+/// - Request-count quota `quota_requests > 0 && quota_requests_used + requests >= quota_requests`; OR
 /// - Any active rolling spend window (`5h`, `1d`, `7d`) with `limit > 0` reaches >= 95% of `limit`.
 pub fn should_force_sync_flush(api_key: &ApiKeyAuthRecord, cost_usd: f64, now_ms: u64) -> bool {
+    should_force_sync_flush_for_request(api_key, cost_usd, 0, now_ms)
+}
+
+/// Request-aware variant of [`should_force_sync_flush`] accounting for `quota_requests` caps.
+pub fn should_force_sync_flush_for_request(
+    api_key: &ApiKeyAuthRecord,
+    cost_usd: f64,
+    requests: u64,
+    now_ms: u64,
+) -> bool {
+    let req_limit = api_key.effective_quota_requests();
+    let req_delta = i64::try_from(requests).unwrap_or(i64::MAX);
+    if req_limit > 0
+        && req_delta > 0
+        && api_key.quota_requests_used.saturating_add(req_delta) >= req_limit
+    {
+        return true;
+    }
     if !cost_usd.is_finite() || cost_usd <= 0.0 {
         return false;
     }
@@ -4222,5 +4241,17 @@ mod tests {
         );
         assert!(legacy.known);
         close(legacy.total_cost, 0.425);
+    }
+
+    #[test]
+    fn p2_should_force_sync_flush_on_quota_requests_cap() {
+        let mut key = ApiKeyAuthRecord {
+            quota_requests: 10,
+            quota_requests_used: 8,
+            ..Default::default()
+        };
+        assert!(!should_force_sync_flush_for_request(&key, 0.0, 1, 1000));
+        key.quota_requests_used = 9;
+        assert!(should_force_sync_flush_for_request(&key, 0.0, 1, 1000));
     }
 }
