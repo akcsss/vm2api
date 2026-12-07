@@ -165,12 +165,6 @@ impl RiskSnapshotStore {
         let now_ms = current_time_ms();
         let now_iso_str = ms_to_iso(now_ms);
         let loaded = match &self.db {
-            StoreDatabase::Sqlite(sqlite) => {
-                let iso = now_iso_str.clone();
-                sqlite
-                    .read(move |conn| load_risk_state_sqlite(conn, &iso, now_ms))
-                    .await?
-            }
             StoreDatabase::Postgres(pool) => load_risk_state_pg(pool, &now_iso_str, now_ms).await?,
         };
 
@@ -320,73 +314,6 @@ impl RiskDataStore for RiskSnapshotStore {
             // Read authoritative prior violation count inside the DB transaction so
             // escalation is lossless across cache invalidations and sibling instances.
             let (_next_violations, expires_at_ms) = match &self.db {
-                StoreDatabase::Sqlite(sqlite) => {
-                    let dk = device_key.clone();
-                    let at = now_iso_str.clone();
-                    let why = reason.clone();
-                    sqlite
-                        .write(move |conn| {
-                            let tx = conn
-                                .transaction_with_behavior(
-                                    rusqlite::TransactionBehavior::Immediate,
-                                )
-                                .map_err(|e| StoreError::Database(e.to_string()))?;
-                            let prior: i64 = tx
-                                .query_row(
-                                    "SELECT violations FROM refusal_device_blocks WHERE device_id = ?1",
-                                    rusqlite::params![&dk],
-                                    |r| r.get(0),
-                                )
-                                .unwrap_or(0);
-                            let next_v = (prior.max(0) as u32) + 1;
-                            let step_idx = (next_v as usize)
-                                .saturating_sub(1)
-                                .min(steps.len().saturating_sub(1));
-                            let minutes = steps[step_idx];
-                            let exp_ms = if minutes == 0 {
-                                None
-                            } else {
-                                Some(now_ms + minutes * 60_000)
-                            };
-                            let exp_iso = exp_ms.map(ms_to_iso);
-
-                            tx.execute(
-                                "INSERT INTO refusal_device_blocks (
-                                    device_id, first_seen_at, last_seen_at, hit_count,
-                                    source_request_id, fingerprint, reason,
-                                    subject_kind, identity_value, session_id, violations, expires_at
-                                 ) VALUES (?1, ?2, ?2, 0, ?3, ?4, ?5, 'device', ?6, ?7, ?8, ?9)
-                                 ON CONFLICT(device_id) DO UPDATE SET
-                                    last_seen_at = excluded.last_seen_at,
-                                    source_request_id = excluded.source_request_id,
-                                    fingerprint = excluded.fingerprint,
-                                    reason = excluded.reason,
-                                    session_id = COALESCE(excluded.session_id, refusal_device_blocks.session_id),
-                                    violations = MAX(refusal_device_blocks.violations, excluded.violations),
-                                    expires_at = CASE
-                                      WHEN refusal_device_blocks.expires_at IS NULL THEN NULL
-                                      WHEN excluded.expires_at IS NULL THEN NULL
-                                      ELSE excluded.expires_at
-                                    END",
-                                rusqlite::params![
-                                    dk,
-                                    at,
-                                    req_id,
-                                    fp,
-                                    why,
-                                    identity_val,
-                                    sess_val,
-                                    next_v as i64,
-                                    exp_iso,
-                                ],
-                            )
-                            .map_err(|e| StoreError::Database(e.to_string()))?;
-                            tx.commit()
-                                .map_err(|e| StoreError::Database(e.to_string()))?;
-                            Ok((next_v, exp_ms))
-                        })
-                        .await?
-                }
                 StoreDatabase::Postgres(pool) => {
                     let mut client = pool
                         .get()
@@ -488,26 +415,6 @@ impl RiskDataStore for RiskSnapshotStore {
             let req_id = event.request_id.to_string();
             let why = reason.clone();
             match &self.db {
-                StoreDatabase::Sqlite(sqlite) => {
-                    let sid = sess_id.clone();
-                    let at = now_iso_str.clone();
-                    sqlite
-                        .write(move |conn| {
-                            conn.execute(
-                                "INSERT INTO refusal_session_blocks (
-                                    session_id, first_seen_at, last_seen_at, hit_count,
-                                    source_request_id, reason
-                                 ) VALUES (?1, ?2, ?2, 0, ?3, ?4)
-                                 ON CONFLICT(session_id) DO UPDATE SET
-                                    last_seen_at = excluded.last_seen_at,
-                                    reason = COALESCE(refusal_session_blocks.reason, excluded.reason)",
-                                rusqlite::params![sid, at, req_id, why],
-                            )
-                            .map_err(|e| StoreError::Database(e.to_string()))?;
-                            Ok(())
-                        })
-                        .await?;
-                }
                 StoreDatabase::Postgres(pool) => {
                     let client = pool
                         .get()
@@ -582,45 +489,6 @@ impl RiskDataStore for RiskSnapshotStore {
         let sess_owned = sess.to_owned();
 
         match &self.db {
-            StoreDatabase::Sqlite(sqlite) => {
-                let dk = subject_key.clone();
-                let at = now_iso_str.clone();
-                let exp = exp_iso_str.clone();
-                let why = clipped_reason.clone();
-                let rid = req_id_str.clone();
-                let sv = sess_owned.clone();
-                sqlite
-                    .write(move |conn| {
-                        conn.execute(
-                            "INSERT INTO refusal_device_blocks (
-                                device_id, first_seen_at, last_seen_at, hit_count,
-                                source_request_id, fingerprint, reason,
-                                subject_kind, identity_value, session_id, violations, expires_at
-                             ) VALUES (?1, ?2, ?2, 0, ?3, NULL, ?4, 'session', ?5, ?5, 1, ?6)
-                             ON CONFLICT(device_id) DO UPDATE SET
-                                last_seen_at = CASE
-                                  WHEN refusal_device_blocks.expires_at IS NULL THEN refusal_device_blocks.last_seen_at
-                                  ELSE excluded.last_seen_at
-                                END,
-                                source_request_id = CASE
-                                  WHEN refusal_device_blocks.expires_at IS NULL THEN refusal_device_blocks.source_request_id
-                                  ELSE excluded.source_request_id
-                                END,
-                                reason = CASE
-                                  WHEN refusal_device_blocks.expires_at IS NULL THEN refusal_device_blocks.reason
-                                  ELSE excluded.reason
-                                END,
-                                expires_at = CASE
-                                  WHEN refusal_device_blocks.expires_at IS NULL THEN NULL
-                                  ELSE excluded.expires_at
-                                END",
-                            rusqlite::params![dk, at, rid, why, sv, exp],
-                        )
-                        .map_err(|e| StoreError::Database(e.to_string()))?;
-                        Ok(())
-                    })
-                    .await?;
-            }
             StoreDatabase::Postgres(pool) => {
                 let client = pool
                     .get()
@@ -698,141 +566,6 @@ fn parse_distill_rules(val: serde_json::Value) -> Vec<serde_json::Value> {
         serde_json::Value::Null => Vec::new(),
         other => vec![other],
     }
-}
-
-fn load_risk_state_sqlite(
-    conn: &rusqlite::Connection,
-    now_iso_str: &str,
-    now_ms: u64,
-) -> Result<LoadedRiskState, StoreError> {
-    let mut settings = BTreeMap::new();
-    let mut distill_rules = Vec::new();
-    let mut jev_config = serde_json::Value::Null;
-
-    if let Ok(mut stmt) = conn.prepare("SELECT key, value FROM settings") {
-        if let Ok(rows) =
-            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        {
-            for (k, raw_v) in rows.flatten() {
-                let parsed = serde_json::from_str::<serde_json::Value>(&raw_v)
-                    .unwrap_or(serde_json::Value::String(raw_v));
-                if REFUSAL_POLICY_SETTING_KEYS.contains(&k.as_str()) {
-                    settings.insert(k, parsed);
-                } else if k == DISTILL_RULES_SETTING_KEY {
-                    distill_rules = parse_distill_rules(parsed);
-                } else if k == JEV_INTERCEPT_SETTING_KEY {
-                    jev_config = parsed;
-                }
-            }
-        }
-    }
-
-    let mut refusal_guards = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT fingerprint, model, first_seen_at, last_seen_at, hit_count,
-                source_request_id, error_message, preview, expires_at, signature
-         FROM refusal_guards
-         WHERE expires_at IS NULL OR expires_at > ?1",
-    ) {
-        if let Ok(rows) = stmt.query_map(rusqlite::params![now_iso_str], |r| {
-            Ok(serde_json::json!({
-                "fingerprint": r.get::<_, String>(0)?,
-                "model": r.get::<_, String>(1)?,
-                "first_seen_at": r.get::<_, String>(2)?,
-                "last_seen_at": r.get::<_, String>(3)?,
-                "hit_count": r.get::<_, i64>(4)?,
-                "source_request_id": r.get::<_, Option<String>>(5)?,
-                "error_message": r.get::<_, Option<String>>(6)?,
-                "preview": r.get::<_, Option<String>>(7)?,
-                "expires_at": r.get::<_, Option<String>>(8)?,
-                "signature": r.get::<_, Option<String>>(9)?,
-            }))
-        }) {
-            for row in rows.flatten() {
-                refusal_guards.push(row);
-            }
-        }
-    }
-
-    let mut device_bans = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT device_id, subject_kind, reason, expires_at
-         FROM refusal_device_blocks
-         WHERE expires_at IS NULL OR expires_at > ?1",
-    ) {
-        if let Ok(rows) = stmt.query_map(rusqlite::params![now_iso_str], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?
-                    .unwrap_or_else(|| "device".to_string()),
-                r.get::<_, Option<String>>(2)?
-                    .unwrap_or_else(|| "refusal_guard".to_string()),
-                r.get::<_, Option<String>>(3)?,
-            ))
-        }) {
-            for (device_id, scope, reason, expires_at) in rows.flatten() {
-                let expires_at_ms = expires_at.as_deref().and_then(parse_iso_to_ms);
-                device_bans.push((
-                    device_id.clone(),
-                    BanRecord {
-                        scope: CompactString::from(scope),
-                        key: CompactString::from(device_id),
-                        reason,
-                        http_status: 400,
-                        expires_at_ms,
-                    },
-                ));
-            }
-        }
-    }
-
-    let mut device_aliases = Vec::new();
-    if let Ok(mut stmt) = conn.prepare("SELECT alias_key, device_key FROM risk_device_aliases") {
-        if let Ok(rows) =
-            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        {
-            for pair in rows.flatten() {
-                device_aliases.push(pair);
-            }
-        }
-    }
-
-    let mut session_bans = Vec::new();
-    if let Ok(mut stmt) = conn.prepare("SELECT session_id, reason FROM refusal_session_blocks") {
-        if let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?
-                    .unwrap_or_else(|| "refusal".to_string()),
-            ))
-        }) {
-            for (sid, reason) in rows.flatten() {
-                session_bans.push((
-                    sid.clone(),
-                    BanRecord {
-                        scope: CompactString::const_new("session"),
-                        key: CompactString::from(sid),
-                        reason,
-                        http_status: 400,
-                        expires_at_ms: None,
-                    },
-                ));
-            }
-        }
-    }
-
-    Ok(LoadedRiskState {
-        snapshot: RefusalPolicySnapshot {
-            settings,
-            refusal_guards,
-            distill_rules,
-            jev_config,
-            loaded_at_ms: now_ms,
-        },
-        device_bans,
-        session_bans,
-        device_aliases,
-    })
 }
 
 async fn load_risk_state_pg(
