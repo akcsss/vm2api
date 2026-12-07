@@ -2018,3 +2018,302 @@ async fn live_pg18_and_redis8_hardening_integration() {
     let _ = tokio::time::timeout(Duration::from_secs(2), redis_sub).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), supervisor).await;
 }
+
+#[tokio::test]
+async fn api_endpoint_multi_subkey_model_aliases_and_key_cooldown() {
+    let dir = TempDir::new("ep-multi-subkey");
+    let sqlite = SqliteStore::open(dir.path.join("ep.db")).unwrap();
+    init_test_sqlite_schema(&sqlite).await;
+
+    sqlite
+        .write(|conn| {
+            conn.execute_batch(
+                r#"
+                ALTER TABLE api_endpoints ADD COLUMN prefix TEXT;
+                ALTER TABLE api_endpoints ADD COLUMN disable_cooling INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE api_endpoint_keys ADD COLUMN cooldown_until TEXT;
+
+                INSERT INTO api_endpoints (id, name, disabled, base_url, headers_json, priority, protocol, body_policy, prefix, disable_cooling)
+                VALUES ('ep1', 'Multi Key EP', 0, 'https://api.example.com', '{"x-custom":"1"}', 10, 'anthropic', 'caller', 'p1', 0);
+
+                INSERT INTO api_endpoint_keys (id, endpoint_id, api_key, proxy_url, disabled, cooldown_until, created_at)
+                VALUES
+                    ('k_disabled', 'ep1', 'sk-disabled', NULL, 1, NULL, '2026-12-01T00:00:00Z'),
+                    ('k_cooled', 'ep1', 'sk-first-cooled', 'http://127.0.0.1:8081', 0, '2099-01-01T00:00:00Z', '2026-12-02T00:00:00Z'),
+                    ('k_ready', 'ep1', 'sk-second-ready', 'http://127.0.0.1:8082', 0, NULL, '2026-12-03T00:00:00Z');
+
+                INSERT INTO api_endpoint_models (id, endpoint_id, sort, upstream_name, alias)
+                VALUES
+                    ('m1', 'ep1', 1, 'claude-sonnet-4-6-primary', 'claude-sonnet-4-6'),
+                    ('m2', 'ep1', 2, 'claude-sonnet-4-6-backup', 'claude-sonnet-4-6');
+                "#,
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+
+    let view = RuntimeViewStore::new(
+        RuntimeViewConfig {
+            project_root: dir.path.clone(),
+            routing_file: dir.path.join("routing.json"),
+            mtime_fallback_interval: Duration::from_secs(60),
+            enable_watcher: false,
+        },
+        Some(StoreDatabase::Sqlite(Arc::clone(&sqlite))),
+        None,
+    )
+    .unwrap();
+
+    let count = view.refresh_api_endpoints_from_db().await.unwrap();
+    assert_eq!(count, 1);
+
+    let ep = view.get_api_endpoint("ep1").expect("ep1 loaded");
+    assert_eq!(ep.prefix.as_deref(), Some("p1"));
+    assert!(!ep.disable_cooling);
+    assert_eq!(
+        ep.api_key_entries.len(),
+        2,
+        "must load ALL enabled sub-keys without single-key truncation"
+    );
+    assert_eq!(ep.api_key_entries[0].id.as_str(), "k_cooled");
+    assert!(ep.api_key_entries[0].cooldown_until_ms.is_some());
+    assert_eq!(ep.api_key_entries[1].id.as_str(), "k_ready");
+    assert_eq!(ep.api_key_entries[1].cooldown_until_ms, None);
+    // Legacy single-key fallback skips cooled key k_cooled and picks ready k_ready.
+    assert_eq!(ep.api_key, "sk-second-ready");
+    assert_eq!(ep.proxy_url.as_deref(), Some("http://127.0.0.1:8082"));
+    // model_aliases keeps all upstream targets in sort order while model_map keeps first compat entry.
+    assert_eq!(
+        ep.model_aliases.get("claude-sonnet-4-6"),
+        Some(&vec![
+            "claude-sonnet-4-6-primary".to_owned(),
+            "claude-sonnet-4-6-backup".to_owned()
+        ])
+    );
+    assert_eq!(
+        ep.model_map.get("claude-sonnet-4-6").map(String::as_str),
+        Some("claude-sonnet-4-6-primary")
+    );
+
+    // Persisting cooldown on k_ready updates both DB and in-memory RuntimeViewStore immediately.
+    let future_ms = 4_102_444_800_000u64; // 2100-01-01T00:00:00Z
+    assert!(
+        view.set_api_endpoint_key_cooldown("k_ready", Some(future_ms))
+            .await
+            .unwrap()
+    );
+    let ep_after = view.get_api_endpoint("ep1").unwrap();
+    assert_eq!(
+        ep_after.api_key_entries[1].cooldown_until_ms,
+        Some(future_ms)
+    );
+    let db_cd: Option<String> = sqlite
+        .read(|conn| {
+            conn.query_row(
+                "SELECT cooldown_until FROM api_endpoint_keys WHERE id = 'k_ready'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+    assert!(db_cd.is_some(), "cooldown_until must be persisted to DB");
+}
+
+#[tokio::test]
+async fn vm_runtime_model_denials_states_and_gemini_env_fields() {
+    let dir = TempDir::new("vm-denials-gemini");
+    let vms_dir = dir.path.join("vms");
+    fs::create_dir_all(&vms_dir).unwrap();
+    fs::write(
+        vms_dir.join("vm-claude.json"),
+        r#"{
+            "id": "vm-claude",
+            "status": "active",
+            "schedulable": true,
+            "allowed_models": ["claude-sonnet-4-6"],
+            "claude": { "account_uuid": "acc-c1", "account_tier": "max" }
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        vms_dir.join("gem-1.json"),
+        r#"{
+            "id": "gem-1",
+            "node_type": "gemini_env",
+            "platform": "gemini",
+            "status": "active",
+            "schedulable": true,
+            "quota_group": "gemini-argon-wtu",
+            "model_group": "gemini-2.5-pro",
+            "bypass_model_group_quota": true,
+            "gemini": { "account_id": "gem-acc-1" }
+        }"#,
+    )
+    .unwrap();
+
+    let sqlite = SqliteStore::open(dir.path.join("vm_state.db")).unwrap();
+    sqlite
+        .write(|conn| {
+            conn.execute_batch(
+                r#"
+                CREATE TABLE accounts (
+                    id TEXT PRIMARY KEY,
+                    vm_id TEXT,
+                    platform TEXT NOT NULL DEFAULT 'claude',
+                    status TEXT NOT NULL DEFAULT 'active',
+                    schedulable INTEGER NOT NULL DEFAULT 1,
+                    extra TEXT NOT NULL DEFAULT '{}',
+                    deleted_at TEXT
+                );
+                CREATE TABLE account_runtime (
+                    account_id TEXT PRIMARY KEY,
+                    vm_id TEXT NOT NULL,
+                    model_states_json TEXT
+                );
+                INSERT INTO accounts (id, vm_id, platform, status, schedulable, extra)
+                VALUES (
+                    'acc-c1',
+                    'vm-claude',
+                    'claude',
+                    'active',
+                    1,
+                    '{"unified":{"model_denied_until":{"claude-opus-4-6":4102444800000,"claude-haiku-4-5":1000}}}'
+                );
+                INSERT INTO account_runtime (account_id, vm_id, model_states_json)
+                VALUES (
+                    'acc-c1',
+                    'vm-claude',
+                    '{"claude-sonnet-4-6":{"status":"cooling","cooldown_until":4102444800000,"reason":"model_429"}}'
+                );
+                "#,
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+
+    let view = RuntimeViewStore::new(
+        RuntimeViewConfig {
+            project_root: dir.path.clone(),
+            routing_file: dir.path.join("routing.json"),
+            mtime_fallback_interval: Duration::from_secs(60),
+            enable_watcher: false,
+        },
+        Some(StoreDatabase::Sqlite(Arc::clone(&sqlite))),
+        None,
+    )
+    .unwrap();
+
+    let overlaid = view.refresh_vm_runtime_states_from_db().await.unwrap();
+    assert_eq!(overlaid, 1);
+
+    let vm = view.get_vm("vm-claude").expect("vm-claude present");
+    assert_eq!(
+        vm.model_denied_until.get("claude-opus-4-6").copied(),
+        Some(4_102_444_800_000)
+    );
+    let sonnet_state = vm.model_states.get("claude-sonnet-4-6").unwrap();
+    assert_eq!(sonnet_state.status.as_str(), "cooling");
+    assert_eq!(sonnet_state.cooldown_until_ms, Some(4_102_444_800_000));
+    assert_eq!(sonnet_state.reason.as_deref(), Some("model_429"));
+    assert!(vm.is_model_denied_or_cooling("claude-opus-4-6", 2_000));
+    assert!(vm.is_model_denied_or_cooling("claude-sonnet-4-6", 2_000));
+    assert!(!vm.is_model_denied_or_cooling("claude-haiku-4-5", 2_000));
+    assert_eq!(
+        vm.allowed_models,
+        vec![CompactString::const_new("claude-sonnet-4-6")]
+    );
+
+    // Disk file refresh preserves DB overlay.
+    fs::write(
+        vms_dir.join("vm-claude.json"),
+        r#"{"id":"vm-claude","status":"active","schedulable":true,"claude":{"account_uuid":"acc-c1"}}"#,
+    )
+    .unwrap();
+    view.refresh_files_now();
+    let vm_reloaded = view.get_vm("vm-claude").unwrap();
+    assert_eq!(
+        vm_reloaded
+            .model_denied_until
+            .get("claude-opus-4-6")
+            .copied(),
+        Some(4_102_444_800_000)
+    );
+    assert!(vm_reloaded.model_states.contains_key("claude-sonnet-4-6"));
+
+    // GeminiEnv fields & list_gemini_envs()
+    let envs = view.list_gemini_envs();
+    assert_eq!(envs.len(), 1);
+    assert_eq!(envs[0].node_key.as_str(), "gemini_env:gem-1");
+    assert_eq!(envs[0].quota_group.as_deref(), Some("gemini-argon-wtu"));
+    assert_eq!(envs[0].model_group.as_deref(), Some("gemini-2.5-pro"));
+    assert!(envs[0].bypass_model_group_quota);
+}
+
+#[tokio::test]
+async fn daily_session_creations_persist_drain_load_and_prune() {
+    let dir = TempDir::new("daily-session-persist");
+    let sqlite = SqliteStore::open(dir.path.join("daily.db")).unwrap();
+    sqlite
+        .write(|conn| {
+            conn.execute_batch(
+                r#"
+                CREATE TABLE vm_daily_session_creations (
+                    platform TEXT NOT NULL,
+                    account_key TEXT NOT NULL,
+                    day_key TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    vm_id TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    PRIMARY KEY (platform, account_key, day_key, session_id)
+                );
+                "#,
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+
+    let store = SchedulerPersistenceStore::new(StoreDatabase::Sqlite(Arc::clone(&sqlite)));
+    let row_old = scheduler_proto::DailySessionCreationDto {
+        platform: CompactString::const_new("anthropic"),
+        account_key: CompactString::const_new("acc-1"),
+        day_key: CompactString::const_new("2026-12-01"),
+        session_id: CompactString::const_new("sess-old"),
+        vm_id: CompactString::const_new("vm1"),
+        created_at_ms: 1_000,
+    };
+    let row_recent = scheduler_proto::DailySessionCreationDto {
+        platform: CompactString::const_new("anthropic"),
+        account_key: CompactString::const_new("acc-1"),
+        day_key: CompactString::const_new("2026-12-08"),
+        session_id: CompactString::const_new("sess-recent"),
+        vm_id: CompactString::const_new("vm1"),
+        created_at_ms: 50_000,
+    };
+
+    // Duplicate PK in same DrainResponse must dedup cleanly and persist idempotently.
+    let batch = scheduler_proto::DrainResponse {
+        ok: true,
+        daily_session_creations: vec![row_old.clone(), row_recent.clone(), row_recent.clone()],
+        ..Default::default()
+    };
+    assert_eq!(store.persist_drain_batch(&batch).await.unwrap(), 3);
+    assert_eq!(store.persist_drain_batch(&batch).await.unwrap(), 3);
+
+    let all = store.load_daily_session_creations(0).await.unwrap();
+    assert_eq!(all, vec![row_old, row_recent.clone()]);
+
+    let filtered = store.load_daily_session_creations(10_000).await.unwrap();
+    assert_eq!(filtered, vec![row_recent.clone()]);
+
+    let pruned = store.prune_daily_session_creations(10_000).await.unwrap();
+    assert_eq!(pruned, 1);
+    assert_eq!(
+        store.load_daily_session_creations(0).await.unwrap(),
+        vec![row_recent]
+    );
+}

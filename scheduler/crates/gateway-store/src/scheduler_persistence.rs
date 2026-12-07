@@ -12,10 +12,11 @@
 use crate::auth::{current_time_ms, ms_to_iso};
 use crate::db::StoreDatabase;
 use crate::error::StoreError;
+use crate::runtime_view::persist_api_endpoint_key_cooldown;
 use compact_str::CompactString;
 use scheduler_proto::{
-    DrainResponse, ModelFamily, NodePenaltyDto, NodeType, StickyBindingDto,
-    StickyResetWatermarkDto, StickyScopeKind,
+    DailySessionCreationDto, DrainResponse, ModelFamily, NodePenaltyDto, NodeType,
+    StickyBindingDto, StickyResetWatermarkDto, StickyScopeKind,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -297,14 +298,163 @@ impl SchedulerPersistenceStore {
         Ok(parse_and_filter_watermarks(raw.as_ref(), now_ms))
     }
 
+    /// Persist `api_endpoint_keys.cooldown_until` (`None` clears cooldown).
+    pub async fn set_api_endpoint_key_cooldown(
+        &self,
+        key_id: &str,
+        cooldown_until_ms: Option<u64>,
+    ) -> Result<bool, StoreError> {
+        persist_api_endpoint_key_cooldown(&self.db, key_id, cooldown_until_ms).await
+    }
+
+    /// Load recent `vm_daily_session_creations` rows (`created_at >= since_ms`) for cross-day
+    /// session continuation across restarts.
+    pub async fn load_daily_session_creations(
+        &self,
+        since_ms: u64,
+    ) -> Result<Vec<DailySessionCreationDto>, StoreError> {
+        let since_i64 = since_ms as i64;
+        match &self.db {
+            StoreDatabase::Sqlite(sqlite) => {
+                sqlite
+                    .read(move |conn| {
+                        let exists: i64 = conn
+                            .query_row(
+                                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'vm_daily_session_creations'",
+                                [],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or(0);
+                        if exists == 0 {
+                            return Ok(Vec::new());
+                        }
+                        let mut stmt = conn
+                            .prepare(
+                                "SELECT platform, account_key, day_key, session_id, vm_id, created_at
+                                 FROM vm_daily_session_creations
+                                 WHERE created_at >= ?1
+                                 ORDER BY created_at ASC, platform ASC, account_key ASC, day_key ASC, session_id ASC",
+                            )
+                            .map_err(|e| StoreError::Database(e.to_string()))?;
+                        let rows = stmt
+                            .query_map([since_i64], |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, String>(1)?,
+                                    r.get::<_, String>(2)?,
+                                    r.get::<_, String>(3)?,
+                                    r.get::<_, String>(4)?,
+                                    r.get::<_, i64>(5).unwrap_or(0),
+                                ))
+                            })
+                            .map_err(|e| StoreError::Database(e.to_string()))?;
+                        let mut out = Vec::new();
+                        for row in rows {
+                            let (platform, account_key, day_key, session_id, vm_id, created_at) =
+                                row.map_err(|e| StoreError::Database(e.to_string()))?;
+                            out.push(DailySessionCreationDto {
+                                platform: CompactString::from(platform),
+                                account_key: CompactString::from(account_key),
+                                day_key: CompactString::from(day_key),
+                                session_id: CompactString::from(session_id),
+                                vm_id: CompactString::from(vm_id),
+                                created_at_ms: created_at.max(0) as u64,
+                            });
+                        }
+                        Ok(out)
+                    })
+                    .await
+            }
+            StoreDatabase::Postgres(pool) => {
+                let client = pool
+                    .get()
+                    .await
+                    .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+                let rows = client
+                    .query(
+                        "SELECT platform, account_key, day_key, session_id, vm_id, created_at
+                         FROM vm_daily_session_creations
+                         WHERE created_at >= $1
+                         ORDER BY created_at ASC, platform ASC, account_key ASC, day_key ASC, session_id ASC",
+                        &[&since_i64],
+                    )
+                    .await
+                    .map_err(|e| StoreError::Database(e.to_string()))?;
+                let mut out = Vec::with_capacity(rows.len());
+                for r in rows {
+                    let platform: String = r.get(0);
+                    let account_key: String = r.get(1);
+                    let day_key: String = r.get(2);
+                    let session_id: String = r.get(3);
+                    let vm_id: String = r.get(4);
+                    let created_at: i64 = r.get(5);
+                    out.push(DailySessionCreationDto {
+                        platform: CompactString::from(platform),
+                        account_key: CompactString::from(account_key),
+                        day_key: CompactString::from(day_key),
+                        session_id: CompactString::from(session_id),
+                        vm_id: CompactString::from(vm_id),
+                        created_at_ms: created_at.max(0) as u64,
+                    });
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    /// Delete stale `vm_daily_session_creations` rows with `created_at < before_ms`.
+    pub async fn prune_daily_session_creations(&self, before_ms: u64) -> Result<usize, StoreError> {
+        let before_i64 = before_ms as i64;
+        match &self.db {
+            StoreDatabase::Sqlite(sqlite) => {
+                sqlite
+                    .write(move |conn| {
+                        let exists: i64 = conn
+                            .query_row(
+                                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'vm_daily_session_creations'",
+                                [],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or(0);
+                        if exists == 0 {
+                            return Ok(0);
+                        }
+                        let deleted = conn
+                            .execute(
+                                "DELETE FROM vm_daily_session_creations WHERE created_at < ?1",
+                                [before_i64],
+                            )
+                            .map_err(|e| StoreError::Database(e.to_string()))?;
+                        Ok(deleted)
+                    })
+                    .await
+            }
+            StoreDatabase::Postgres(pool) => {
+                let client = pool
+                    .get()
+                    .await
+                    .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+                let deleted = client
+                    .execute(
+                        "DELETE FROM vm_daily_session_creations WHERE created_at < $1",
+                        &[&before_i64],
+                    )
+                    .await
+                    .map_err(|e| StoreError::Database(e.to_string()))?;
+                Ok(deleted as usize)
+            }
+        }
+    }
+
     /// Persist a `DrainResponse` batch (`sticky_upserts`, `sticky_deletes`, `penalty_upserts`,
-    /// `penalty_deletes`, `sticky_reset_watermarks`) atomically to SQLite or PostgreSQL 18.
+    /// `penalty_deletes`, `sticky_reset_watermarks`, `daily_session_creations`) atomically to SQLite or PostgreSQL 18.
     pub async fn persist_drain_batch(&self, batch: &DrainResponse) -> Result<usize, StoreError> {
         let total = batch.sticky_upserts.len()
             + batch.sticky_deletes.len()
             + batch.penalty_upserts.len()
             + batch.penalty_deletes.len()
-            + batch.sticky_reset_watermarks.len();
+            + batch.sticky_reset_watermarks.len()
+            + batch.daily_session_creations.len();
         if total == 0 {
             return Ok(0);
         }
@@ -357,6 +507,19 @@ impl SchedulerPersistenceStore {
             .collect();
 
         let watermarks = batch.sticky_reset_watermarks.clone();
+        let mut daily_map: HashMap<(String, String, String, String), DailySessionCreationDto> =
+            HashMap::with_capacity(batch.daily_session_creations.len());
+        for d in &batch.daily_session_creations {
+            daily_map
+                .entry((
+                    d.platform.to_string(),
+                    d.account_key.to_string(),
+                    d.day_key.to_string(),
+                    d.session_id.to_string(),
+                ))
+                .or_insert_with(|| d.clone());
+        }
+        let daily_creations: Vec<DailySessionCreationDto> = daily_map.into_values().collect();
         let now_ms = current_time_ms();
         let now_iso = ms_to_iso(now_ms);
 
@@ -528,6 +691,37 @@ impl SchedulerPersistenceStore {
                                     rusqlite::params![RESET_WATERMARKS_SETTING_KEY, encoded, now_iso],
                                 )
                                 .map_err(|e| StoreError::Database(e.to_string()))?;
+                            }
+                        }
+
+                        if !daily_creations.is_empty() {
+                            let exists: i64 = tx
+                                .query_row(
+                                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'vm_daily_session_creations'",
+                                    [],
+                                    |r| r.get(0),
+                                )
+                                .unwrap_or(0);
+                            if exists > 0 {
+                                let mut stmt = tx
+                                    .prepare(
+                                        "INSERT INTO vm_daily_session_creations (
+                                            platform, account_key, day_key, session_id, vm_id, created_at
+                                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                                         ON CONFLICT (platform, account_key, day_key, session_id) DO NOTHING",
+                                    )
+                                    .map_err(|e| StoreError::Database(e.to_string()))?;
+                                for d in &daily_creations {
+                                    stmt.execute(rusqlite::params![
+                                        d.platform.as_str(),
+                                        d.account_key.as_str(),
+                                        d.day_key.as_str(),
+                                        d.session_id.as_str(),
+                                        d.vm_id.as_str(),
+                                        d.created_at_ms as i64,
+                                    ])
+                                    .map_err(|e| StoreError::Database(e.to_string()))?;
+                                }
                             }
                         }
 
@@ -779,6 +973,52 @@ impl SchedulerPersistenceStore {
                         "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3)
                          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
                         &[&RESET_WATERMARKS_SETTING_KEY, &encoded, &now_iso],
+                    )
+                    .await
+                    .map_err(|e| StoreError::Database(e.to_string()))?;
+                }
+
+                if !daily_creations.is_empty() {
+                    let platforms: Vec<String> = daily_creations
+                        .iter()
+                        .map(|d| d.platform.to_string())
+                        .collect();
+                    let account_keys: Vec<String> = daily_creations
+                        .iter()
+                        .map(|d| d.account_key.to_string())
+                        .collect();
+                    let day_keys: Vec<String> = daily_creations
+                        .iter()
+                        .map(|d| d.day_key.to_string())
+                        .collect();
+                    let session_ids: Vec<String> = daily_creations
+                        .iter()
+                        .map(|d| d.session_id.to_string())
+                        .collect();
+                    let vm_ids: Vec<String> = daily_creations
+                        .iter()
+                        .map(|d| d.vm_id.to_string())
+                        .collect();
+                    let created_ats: Vec<i64> = daily_creations
+                        .iter()
+                        .map(|d| d.created_at_ms as i64)
+                        .collect();
+                    tx.execute(
+                        "INSERT INTO vm_daily_session_creations (
+                            platform, account_key, day_key, session_id, vm_id, created_at
+                         )
+                         SELECT * FROM UNNEST(
+                            $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::bigint[]
+                         )
+                         ON CONFLICT (platform, account_key, day_key, session_id) DO NOTHING",
+                        &[
+                            &platforms,
+                            &account_keys,
+                            &day_keys,
+                            &session_ids,
+                            &vm_ids,
+                            &created_ats,
+                        ],
                     )
                     .await
                     .map_err(|e| StoreError::Database(e.to_string()))?;
